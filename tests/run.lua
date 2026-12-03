@@ -107,6 +107,69 @@ test("unidentifiable kill records nothing, quietly", function()
     assert(not T.said("couldn't be identified"), "unresolved kills shouldn't print to chat")
 end)
 
+test("killing blow without honor (PARTY_KILL, counter still): recorded as our kill", function()
+    T.boot()
+    T.guids["Player-6930-1"] = { "Hunter", "HUNTER", "Dwarf", 2, "Patrik", "Leez" }
+    T.clock = 10
+    T.fire("UNIT_DIED", "Player-6930-1")
+    T.fire("PARTY_KILL", "Player-1-0001", "Player-6930-1")
+    T.fire("PARTY_KILL", "Player-1-0001", "Player-6930-1")          -- a repeat changes nothing
+    assert(#T.reports() == 1, "expected 1 kill, got " .. #T.reports())
+    local r = T.last()
+    assert(r.kind == "kill" and r.victim.name == "Patrik" and r.victim.surname == "Leez" and r.victim.guid == "Player-6930-1", "victim")
+    assert(r.killer and r.killer.name == "Gorvash", "killing blow is ours")
+    assert(r.honor == nil, "no honor")
+end)
+
+test("killing blow: only ours (or our pet's) on enemy players", function()
+    T.boot()
+    T.guids["Player-1-ally"] = { "Priest", "PRIEST", "Undead", 2, "Mirra", "Vale" }
+    T.guids["Player-6930-2"] = { "Mage", "MAGE", "Gnome", 3, "Whumpster", "Bog" }
+    T.guids["Player-1-horde"] = { "Shaman", "SHAMAN", "Troll", 2, "Zulrak", "Mojo" }
+    T.group = { "Player-1-ally" }
+    T.clock = 10
+    T.fire("PARTY_KILL", "Player-1-ally", "Player-6930-2")           -- a group member's blow
+    T.fire("PARTY_KILL", "Player-1-0001", "Creature-0-1-2-3-4-5")    -- a mob
+    T.fire("PARTY_KILL", "Player-1-0001", "Player-1-horde")          -- our own faction
+    T.fire("PARTY_KILL", "Player-1-0001", T.SECRET)
+    assert(#T.reports() == 0, "recorded " .. #T.reports())
+    T.units.pet = { name = "Zhar", guid = "Pet-0-1-2-3-4-5" }
+    T.fire("PARTY_KILL", "Pet-0-1-2-3-4-5", "Player-6930-2")
+    assert(#T.reports() == 1 and T.last().victim.name == "Whumpster", "pet's killing blow")
+end)
+
+test("killing blow + counter: one kill, with the honor that follows", function()
+    T.boot()
+    T.guids["Player-6930-1"] = { "Hunter", "HUNTER", "Dwarf", 2, "Patrik", "Leez" }
+    T.clock = 10
+    T.fire("PARTY_KILL", "Player-1-0001", "Player-6930-1")
+    T.fire("UNIT_DIED", "Player-6930-1")
+    T.hk = 1; T.fire("PLAYER_PVP_KILLS_CHANGED")
+    T.clock = 11
+    T.fire("CHAT_MSG_COMBAT_HONOR_GAIN", "You have been awarded 4 Honor.")
+    assert(#T.reports() == 1, "expected 1 kill, got " .. #T.reports())
+    local r = T.last()
+    assert(r.killer and r.killer.name == "Gorvash" and r.honor == 4, "killer / honor")
+    -- A later kill the counter reports is its own kill.
+    T.guids["Player-6930-3"] = { "Rogue", "ROGUE", "Human", 2, "Fenwick", "Hale" }
+    T.clock = 40
+    T.fire("UNIT_DIED", "Player-6930-3")
+    T.hk = 2; T.fire("PLAYER_PVP_KILLS_CHANGED")
+    assert(#T.reports() == 2 and T.last().victim.name == "Fenwick" and T.last().killer == nil, "second kill")
+end)
+
+test("counter kill, then our killing blow: the same kill gets its killer", function()
+    T.boot()
+    T.guids["Player-6930-1"] = { "Hunter", "HUNTER", "Dwarf", 2, "Patrik", "Leez" }
+    T.clock = 10
+    T.fire("UNIT_DIED", "Player-6930-1")
+    T.hk = 1; T.fire("PLAYER_PVP_KILLS_CHANGED")
+    assert(#T.reports() == 1 and T.last().killer == nil)
+    T.fire("PARTY_KILL", "Player-1-0001", "Player-6930-1")
+    assert(#T.reports() == 1, "expected 1 kill, got " .. #T.reports())
+    assert(T.last().killer and T.last().killer.name == "Gorvash", "killing blow added")
+end)
+
 local function ev(src, srcGUID, dest, destGUID, spell, amount, overkill, ts)
     return { sourceName = src, sourceGUID = srcGUID, destName = dest, destGUID = destGUID, spellName = spell,
              amount = amount, overkill = overkill, event = "SPELL_DAMAGE", timestamp = ts }

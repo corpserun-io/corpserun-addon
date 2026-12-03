@@ -4,7 +4,9 @@
 --   * kills  come from honor messages (CHAT_MSG_COMBAT_HONOR_GAIN) where the
 --            client sends them, else from the honorable-kill counter
 --            (PLAYER_PVP_KILLS_CHANGED) with the victim found among dead enemy
---            units or, in battlegrounds, from scoreboard death counts
+--            units or, in battlegrounds, from scoreboard death counts; kills
+--            that move no counter (no honor: a much lower victim, or our DoT
+--            finishing them after we died) from PARTY_KILL, our killing blow
 --   * deaths come from PLAYER_DEAD, with attackers guessed from enemy players
 --     who were targeting us while we took damage (UNIT_COMBAT on "player")
 -- Reports use the server's submission format (docs/KILL_SUBMISSION.md).
@@ -245,6 +247,8 @@ end
 --- Store a kill report. victim: Character table (at least a name).
 --- killerIsMe: we landed the killing blow (when known).
 local NearbyHelpers   -- (victim, current attackers) -> other players fighting it; see below
+local blows = {}      -- our killing blows (PARTY_KILL): { clock, report, claimed }
+local BlowHonor       -- (amount): a victimless honor line -> the killing blow it paid for; see below
 
 local function RecordKill(victim, honor, killerIsMe, source)
     local now = ns.Now()
@@ -269,8 +273,9 @@ local function RecordKill(victim, honor, killerIsMe, source)
     if MeterUsable() then awaiting[report] = true end
     Store(report)
     ns.Print("Recorded kill: |cffffffff%s|r%s. %d to export (/cr).",
-        victim.name, honor and string.format(" (+%d honor)", honor) or "", ns.PendingCount())
+        ns.FullName(victim), honor and string.format(" (+%d honor)", honor) or "", ns.PendingCount())
     if ns.OnReportsChanged then ns.OnReportsChanged() end
+    return report
 end
 
 local function OnHonorMessage(msg)
@@ -278,7 +283,10 @@ local function OnHonorMessage(msg)
     if not name then
         -- "You have been awarded N Honor." (no victim): remember it for a counter kill.
         local award = tonumber((msg or ""):match("(%d+)"))
-        if award then ns.lastHonorAward = { amount = award, at = ns.Now() } end
+        if award then
+            ns.lastHonorAward = { amount = award, at = ns.Now() }
+            pcall(BlowHonor, award)
+        end
         return
     end
     local now = ns.Now()
@@ -304,6 +312,7 @@ end
 
 local RESOLVE_DELAY = 1.5      -- let deaths, nameplates and honor messages settle
 local RESOLVE_TIMEOUT = 12     -- give up identifying a victim after this
+local BLOW_COUNTER_WINDOW = 2  -- a killing blow and the counter moving this close are one kill
 local hkCount                  -- last seen session honorable kills
 local pending = {}             -- kills waiting for a victim: { at = time, clock = GetTime }
 local recentVictims = {}       -- [name] = time recorded (avoid double counting)
@@ -410,6 +419,14 @@ ResolvePending = function()
         lastKill.source = nil
         if #pending == 0 then return end
     end
+    -- So is one our own killing blow (PARTY_KILL) recorded as the counter moved.
+    for _, b in ipairs(blows) do
+        if #pending > 0 and not b.claimed and math.abs(b.clock - pending[1].clock) <= BLOW_COUNTER_WINDOW then
+            b.claimed = true
+            table.remove(pending, 1)
+        end
+    end
+    if #pending == 0 then return end
     local killClock = pending[1].clock
 
     local candidates, seenNames = {}, {}
@@ -793,7 +810,7 @@ local function FinishDeath(report, fightCopy, diedAt, suspects)
     Store(report)
     if ns.DebugEnabled() then pcall(ns.Debug, "death_recorded", { recap = recap ~= nil and recap.attackers ~= nil, attackers = report.attackers and #report.attackers or 0, killer = report.killer and report.killer.name }) end
     ns.Print("Recorded death%s. %d to export (/cr).",
-        report.killer and (" to |cffffffff" .. report.killer.name .. "|r") or "", ns.PendingCount())
+        report.killer and (" to |cffffffff" .. ns.FullName(report.killer) .. "|r") or "", ns.PendingCount())
     if ns.OnReportsChanged then ns.OnReportsChanged() end
 end
 
@@ -926,8 +943,8 @@ local function RecordKillmail(km, src)
     lastKill.name, lastKill.at, lastKill.source = victim.name, ns.Now(), "killmail"
     Store(report)
     if ns.DebugEnabled() then pcall(ns.Debug, "killmail", { victim = victim.name, killer = km.killer and km.killer.name, attackers = km.attackers and #km.attackers or 0 }) end
-    local kb = km.killer and (km.killer.guid == myGUID and "your killing blow" or ("killing blow: " .. km.killer.name)) or nil
-    ns.Print("Recorded kill: |cffffffff%s|r%s. %d to export (/cr).", victim.name, kb and (" (" .. kb .. ")") or "", ns.PendingCount())
+    local kb = km.killer and (km.killer.guid == myGUID and "your killing blow" or ("killing blow: " .. ns.FullName(km.killer))) or nil
+    ns.Print("Recorded kill: |cffffffff%s|r%s. %d to export (/cr).", ns.FullName(victim), kb and (" (" .. kb .. ")") or "", ns.PendingCount())
     if ns.OnReportsChanged then ns.OnReportsChanged() end
 end
 
@@ -1474,6 +1491,76 @@ function ns.Backfill()
     return made
 end
 
+-- ---------------------------------------------------------------------------
+-- Killing blows: PARTY_KILL (killer GUID, victim GUID) fires when we, our pet
+-- or a group member land one. Ours on an enemy player is a kill whether or not
+-- it pays honor. The honorable-kill counter stays still for a victim worth no
+-- honor (much lower level) and for a DoT that finishes them after we died, so
+-- without this those kills were never recorded. When the counter did record
+-- the kill, this only adds that the killing blow was ours.
+-- ---------------------------------------------------------------------------
+
+local BLOW_SAME_KILL = 20       -- a kill of the same victim this recent is the same kill
+local BLOW_HONOR_WINDOW = 5     -- the honor line follows the kill within this
+
+--- Change a report that hasn't been exported (nor has any after it: they are
+--- signed in a chain) and sign it again. Returns false if it couldn't.
+local function Amend(i, change)
+    local list = Reports()
+    for j = i, #list do if list[j].exported_at then return false end end
+    change(list[i])
+    Unsign(i)
+    if ns.SignReports then pcall(ns.SignReports) end
+    if ns.OnReportsChanged then ns.OnReportsChanged() end
+    return true
+end
+
+local function ReportIndex(report)
+    local list = Reports()
+    for i = #list, 1, -1 do if list[i] == report then return i end end
+end
+
+local function OnPartyKill(killer, victimGUID)
+    killer, victimGUID = ns.Str(killer), ns.Str(victimGUID)     -- secret / missing -> nil
+    if not killer or not victimGUID or not victimGUID:find("^Player%-") then return end
+    if killer ~= ns.Try(UnitGUID, "player") and killer ~= ns.Try(UnitGUID, "pet") then return end
+    local victim = CharFromGUID(victimGUID)
+    if not victim or not IsEnemyDeath(victimGUID, victim) then return end
+    local now = ns.Now()
+    -- Already recorded (the counter or an honor message got there first): the
+    -- killing blow was ours.
+    local list = Reports()
+    for i = #list, 1, -1 do
+        local r = list[i]
+        if now - (r.occurred_at or 0) > BLOW_SAME_KILL then break end
+        if r.kind == "kill" and r.victim and (r.victim.guid == victimGUID or (not r.victim.guid and SameName(r.victim, victim))) then
+            if not r.killer then Amend(i, function(x) x.killer = ns.PlayerReporter() end) end
+            if ns.DebugEnabled() then pcall(ns.Debug, "party_kill", { victim = victim.name, known = true }) end
+            return
+        end
+    end
+    recentVictims[victim.name] = now
+    local blow = { clock = Clock() }
+    blows[#blows + 1] = blow
+    while #blows > 20 do table.remove(blows, 1) end
+    if ns.DebugEnabled() then pcall(ns.Debug, "party_kill", { victim = victim.name, known = false }) end
+    blow.report = RecordKill(victim, nil, true, "party_kill")
+end
+
+--- "You have been awarded N Honor." right after a killing blow the counter
+--- counted too: that kill's honor.
+function BlowHonor(amount)
+    local clock = Clock()
+    for n = #blows, 1, -1 do
+        local b = blows[n]
+        if b.claimed and b.report and not b.report.honor and clock - b.clock >= 0 and clock - b.clock <= BLOW_HONOR_WINDOW then
+            local i = ReportIndex(b.report)
+            if i then Amend(i, function(x) x.honor = amount end) end
+            return
+        end
+    end
+end
+
 -- One queued scan at a time: the meter's update event can fire many times a
 -- second, and each scan reads every recap the meter lists.
 local scanQueued = false
@@ -1519,6 +1606,7 @@ function ns.StartRecording()
     frame:RegisterEvent("PLAYER_PVP_KILLS_CHANGED")
     frame:RegisterEvent("PLAYER_ENTERING_WORLD")
     pcall(frame.RegisterEvent, frame, "UNIT_DIED")   -- 12.x engines only
+    pcall(frame.RegisterEvent, frame, "PARTY_KILL")  -- killing blows; not an event on every client
     pcall(frame.RegisterEvent, frame, "DAMAGE_METER_COMBAT_SESSION_UPDATED")
     if C_Timer and C_Timer.NewTicker then
         C_Timer.NewTicker(20, function() pcall(ns.ScanKillmails) end)
@@ -1545,6 +1633,8 @@ local function OnEvent(event, ...)
         OnKillsChanged()
     elseif event == "UNIT_DIED" then
         OnUnitDied((...))
+    elseif event == "PARTY_KILL" then
+        OnPartyKill(...)
     elseif event == "DAMAGE_METER_COMBAT_SESSION_UPDATED" then
         -- The meter is secret in combat; leaving combat scans anyway.
         if not ns.Try(UnitAffectingCombat, "player") then ScanSoon(0.5) end

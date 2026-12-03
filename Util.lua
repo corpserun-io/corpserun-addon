@@ -128,6 +128,16 @@ function ns.ShortName(name)
     return (name:match("^%s*(%S+)")) or name
 end
 
+--- A Character's name for display: "Swinton Lightsblade" when its surname is
+--- known (Forever), else just the name. `fallback` when there's no character.
+function ns.FullName(char, fallback)
+    local name = type(char) == "table" and type(char.name) == "string" and char.name or nil
+    if not name then return fallback end
+    local surname = char.surname
+    if type(surname) == "string" and surname ~= "" then return name .. " " .. surname end
+    return name
+end
+
 --- "Swinton Lightsblade-CAMWOWUS1Realm8PvP" -> "Swinton", "Lightsblade".
 --- Returns the first name and the surname after the space (or nil).
 function ns.SplitName(full)

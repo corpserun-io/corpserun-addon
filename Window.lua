@@ -109,9 +109,9 @@ local function ShowTooltip(row)
     local o = Opponent(r)
     GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
     if r.kind == "kill" then
-        GameTooltip:AddLine(KILL_COLOR .. "Kill|r  " .. ClassColor(o and o.class) .. (o and o.name or "Unknown") .. "|r")
+        GameTooltip:AddLine(KILL_COLOR .. "Kill|r  " .. ClassColor(o and o.class) .. ns.FullName(o, "Unknown") .. "|r")
     else
-        GameTooltip:AddLine(LOSS_COLOR .. "Death|r  killed by " .. ClassColor(o and o.class) .. (o and o.name or "unknown") .. "|r")
+        GameTooltip:AddLine(LOSS_COLOR .. "Death|r  killed by " .. ClassColor(o and o.class) .. ns.FullName(o, "unknown") .. "|r")
     end
     local desc = Describe(o)
     if desc then GameTooltip:AddLine(desc, 1, 1, 1) end
@@ -133,7 +133,7 @@ local function ShowTooltip(row)
         GameTooltip:AddLine(" ")
         GameTooltip:AddLine("Attackers", 0.54, 0.56, 0.61)
         for _, a in ipairs(r.attackers) do
-            GameTooltip:AddLine("  " .. ClassColor(a.class) .. a.name .. "|r " .. DIM .. (ClassName(a.class) or "") .. "|r")
+            GameTooltip:AddLine("  " .. ClassColor(a.class) .. ns.FullName(a, "Unknown") .. "|r " .. DIM .. (ClassName(a.class) or "") .. "|r")
         end
     end
     if r.gear and #r.gear > 0 then
@@ -224,7 +224,7 @@ local function FillRow(row, r)
         row.tag:SetText(LOSS_COLOR .. "LOSS|r")
     end
 
-    local name = o and o.name or "Unknown"
+    local name = ns.FullName(o, "Unknown")
     if r.kind == "death" and not r.killer and r.attackers and #r.attackers > 1 then
         name = name .. DIM .. " +" .. (#r.attackers - 1) .. "|r"
     end
